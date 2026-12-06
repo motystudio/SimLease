@@ -117,7 +117,7 @@ check "json doesn't wait for a busy lock, nor clean up, nor touch the lock" '[ $
 check "json still ignores the mismatched lease" '[ "$(/usr/bin/jq -r ".[0].session" "$T/out")" = "" ]'
 kill $L; wait $L 2>/dev/null; rm -rf "$LOCK"
 reset; lease $U1 ios "iPhone 17 Pro" other 0; transcript other.jsonl 0
-check "json keys unchanged" '[ "$(jf ".[0] | keys | join(\",\")")" = "host,id,lastActive,live,name,pinned,platform,session,shutdownInMin" ]'
+check "json keys unchanged" '[ "$(jf ".[0] | keys | join(\",\")")" = "host,id,lastActive,live,name,pinLeftMin,pinned,platform,session,shutdownInMin" ]'
 
 echo "== 3. acquire --name of a device held by another live session"
 reset; lease $U1 ios "iPhone 17 Pro" other 0; transcript other.jsonl 0
@@ -166,7 +166,7 @@ echo "== 5. lowercase UDID, no Xcode, SDK paths"
 reset; U3=ABCDEF01-2345-6789-ABCD-EF0123456789; printf '%s\tiPad\tBooted\n' $U3 >> "$S/ios"; sl kill $(echo $U3 | tr A-F a-f) > /dev/null
 check "kill with a lowercase UDID goes to simctl" 'grep -q "simctl shutdown $U3" "$S/calls" && ! grep -q "^adb -s" "$S/calls"'
 reset; sl pin "aaaaaaaa-1111-1111-1111-111111111111" > /dev/null
-check "pin with a lowercase UDID is an iOS pin (uppercased)" 'grep -qx "AAAAAAAA-1111-1111-1111-111111111111" "$D/.pinned"'
+check "pin with a lowercase UDID is an iOS pin (uppercased)" 'grep -q "^AAAAAAAA-1111-1111-1111-111111111111	[0-9]*$" "$D/.pinned"'
 reset; touch "$S/noxcode"; printf 'emulator-5554\tPixel_A\n' > "$S/android"; sl json > "$T/out"; sl status > /dev/null; sl reap
 check "no Xcode: json/status/reap never run xcrun" '! grep -q xcrun "$S/calls" && [ "$(/usr/bin/jq -r "map(.platform) | join(\",\")" "$T/out")" = android ]'
 check "Intel Homebrew Android SDK is searched" 'grep -q /usr/local/share/android-commandlinetools "$SCRIPT"'
@@ -256,5 +256,31 @@ sl config set SIM_LEASE_MAX_IOS 3 > /dev/null
 check "a value the user set wins, the suggestion stays" '[ "$(caps)" = "3 2" ] && [ "$(sl config json | /usr/bin/jq .suggested.ios)" = 5 ]'
 sl config reset SIM_LEASE_MAX_IOS; check "reset goes back to the suggestion" '[ "$(caps)" = "5 2" ]'
 rm -f "$H/.claude/sim-lease.conf"
+
+echo "== 10. pins lapse after SIM_LEASE_PIN_HOURS"
+reset; lease $U1 ios "iPhone 17 Pro" none 60 $(( $(date +%s) - 3600 )); sl pin $U1 > /dev/null; sl reap
+check "a fresh pin keeps a released device on" '! grep -q "simctl shutdown" "$S/calls" && [ "$(jf ".[0].pinned")" = true ] && [ "$(jf ".[0].pinLeftMin")" -ge 718 ]'
+printf '%s\t%s\n' $U1 $(( $(date +%s) - 13 * 3600 )) > "$D/.pinned"; sl reap
+check "after 12 h the pin lapses and the idle device is shut down" 'grep -q "simctl shutdown $U1" "$S/calls" && ! grep -q $U1 "$D/.pinned" && grep -q "pin lapsed $U1" "$D/sim-lease.log"'
+reset; lease $U1 ios "iPhone 17 Pro" none 60 $(( $(date +%s) - 3600 )); printf '%s\n' $U1 > "$D/.pinned"; ago $(( 13 * 60 )) "$D/.pinned"; sl reap
+check "a pin from an older version counts from the file's date" 'grep -q "simctl shutdown $U1" "$S/calls"'
+reset; lease $U1 ios "iPhone 17 Pro" none 60 $(( $(date +%s) - 3600 )); printf '%s\n' $U1 > "$D/.pinned"; sl reap
+check "a recent pin from an older version is kept, with a time" '! grep -q "simctl shutdown" "$S/calls" && grep -q "^$U1	[0-9]*$" "$D/.pinned"'
+reset; lease $U1 ios "iPhone 17 Pro" none 60 $(( $(date +%s) - 3600 )); printf '%s\t%s\n' $U1 $(( $(date +%s) - 999 * 3600 )) > "$D/.pinned"; X=SIM_LEASE_PIN_HOURS=0; sl reap
+check "SIM_LEASE_PIN_HOURS=0: pins never lapse" '! grep -q "simctl shutdown" "$S/calls" && [ "$(jf ".[0].pinLeftMin")" = -1 ] && [ "$(jf ".[0].pinned")" = true ]'
+reset; sl pin $U1 > /dev/null; sl unpin $U1 > /dev/null
+check "unpin removes the pin" '! grep -q $U1 "$D/.pinned"'
+reset; lease $U1 ios "iPhone 17 Pro" none 60 $(( $(date +%s) - 3600 )); printf '%s\n' $U1 > "$D/.pinned"; ago $(( 13 * 60 )) "$D/.pinned"; sl pin $U2 > /dev/null
+check "pinning another device doesn't renew an old untimed pin" '! grep -q $U1 "$D/.pinned" && grep -q $U2 "$D/.pinned"'
+reset; lease $U1 ios "iPhone 17 Pro" none 60 $(( $(date +%s) - 3600 )); printf '%s\t%s\n' $U1 $(( $(date +%s) - 12 * 3600 - 30 )) > "$D/.pinned"
+check "a pin that lapsed seconds ago no longer counts" '[ "$(jf ".[0].pinned")" = false ]'
+
+echo "== 11. the app the session runs in"
+reset; sed -i '' "s/	Booted$/	Shutdown/" "$S/ios"; transcript $ME.jsonl 0; X="CLAUDE_CODE_ENTRYPOINT=t3-code T3CODE_THREAD_ID=thread-42"; sl acquire ios > /dev/null 2>&1
+check "a T3 Code session records its thread" '[ "$(jf ".[0].host")" = "t3:thread-42" ]'
+reset; sed -i '' "s/	Booted$/	Shutdown/" "$S/ios"; transcript $ME.jsonl 0; X="CLAUDE_CODE_HOST_SESSION_ID=local_7 CLAUDE_CODE_ENTRYPOINT=t3-code T3CODE_THREAD_ID=thread-42"; sl acquire ios > /dev/null 2>&1
+check "the desktop app's session id wins" '[ "$(jf ".[0].host")" = "local_7" ]'
+reset; sed -i '' "s/	Booted$/	Shutdown/" "$S/ios"; transcript $ME.jsonl 0; X="CLAUDE_CODE_ENTRYPOINT=cli T3CODE_THREAD_ID=thread-42"; sl acquire ios > /dev/null 2>&1
+check "a session that only inherited the thread id doesn't record it" '[ "$(jf ".[0].host")" = "" ]'
 
 echo; echo "$pass passed, $fail failed"; [ "$fail" = 0 ]

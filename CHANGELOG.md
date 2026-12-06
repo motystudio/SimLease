@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-06
+
+### Added
+
+- SimBar names the sessions run in T3 Code after their thread, and clicking one opens that thread in T3 Code. `acquire` records the thread (`T3CODE_THREAD_ID`) with the lease.
+
+### Changed
+
+- A pin now lapses after `SIM_LEASE_PIN_HOURS` (12 h by default, `0` = never, also in Settings). A forgotten pin used to keep a simulator booted for good, and since sessions reuse an idle booted iPhone first, every session ended up on that one. SimBar shows the time a pin has left.
+
 ## [1.1.1] - 2026-11-07
 
 ### Changed
@@ -57,7 +67,8 @@ Initial public release.
 - Automatic updates with Sparkle.
 - Homebrew cask (`brew install --cask motystudio/tap/simlease`), signed and notarized universal build (Apple silicon and Intel).
 
-[Unreleased]: https://github.com/motystudio/SimLease/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/motystudio/SimLease/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/motystudio/SimLease/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/motystudio/SimLease/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/motystudio/SimLease/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/motystudio/SimLease/releases/tag/v1.0.0

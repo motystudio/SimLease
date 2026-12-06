@@ -60,7 +60,7 @@ You can reopen it at any time from the gear menu in SimBar. From then on, new Cl
 | The session has been idle for 20 min, or runs `sim-lease release` | The device stays booted 10 more min so another session can reuse it, then it is shut down |
 | The session ends | The `SessionEnd` hook releases its devices (same 10 min grace) |
 | A device was started by hand, outside sim-lease | It is left alone by default. With `SIM_LEASE_ADOPT_UNMANAGED=1`, it is shut down after 30 min unless a session leases it. A session can lease it either way, and from then on it is managed like any other |
-| A device is pinned (`sim-lease pin ID`, or the pin in SimBar) | It is never shut down automatically, only by hand |
+| A device is pinned (`sim-lease pin ID`, or the pin in SimBar) | It is not shut down automatically for `SIM_LEASE_PIN_HOURS` (12 h by default), then the pin lapses. Sessions can still lease it |
 | The cap is reached and no device can be freed | `acquire` exits with code 3; retry with `--wait 300` |
 
 Physical devices are never touched: only simulators and emulators (`emulator-*` serials) are listed or shut down.
@@ -70,7 +70,7 @@ Leases are plain files in `~/.claude/sim-leases/`, along with a log (`sim-lease.
 ### SimBar
 
 - Each booted device shows its RAM and CPU and the session holding it.
-- Clicking the session's name opens it in the Claude desktop app.
+- Clicking the session's name opens it where it runs: the Claude desktop app, or the thread in T3 Code.
 - Clicking the phone icon shows the device: the emulator window on Android; on iOS, Simulator.app, or DeviceHub since Xcode 27 (which cannot be told which device to show).
 - The power button shuts a device down; the pin keeps it alive.
 - If the menu bar icon is hidden (for example by a crowded menu bar), launching the app again opens the panel in a window.
@@ -88,6 +88,7 @@ Open **Settings…** from the gear menu in SimBar (⌘,), or use the CLI. Values
 | `SIM_LEASE_GRACE_MIN` | `10` | A released device stays booted this many minutes for reuse, then is shut down |
 | `SIM_LEASE_ADOPT_UNMANAGED` | `0` | `1` = also shut down devices started by hand, outside sim-lease |
 | `SIM_LEASE_UNMANAGED_GRACE_MIN` | `30` | With adoption on, minutes before an unleased hand-started device is shut down |
+| `SIM_LEASE_PIN_HOURS` | `12` | Hours a pin keeps a device on before it lapses (`0` = pins never lapse) |
 
 The default limits leave 16 GB for macOS, Xcode and the sessions, then give two thirds of the remaining memory to iOS at 6 GB per simulator, and a third to Android at 8 GB per emulator. That gives 2 iOS and 1 Android up to 36 GB, 3 and 1 with 48 GB, 5 and 2 with 64 GB, 10 and 4 with 128 GB. A value you set yourself always wins.
 
@@ -106,7 +107,7 @@ sim-lease release [ID]               release this session's lease(s); the device
 sim-lease release-session [SID]      release every lease of a session (used by the SessionEnd hook)
 sim-lease status                     booted devices and who holds them
 sim-lease json                       the same, as JSON (used by SimBar)
-sim-lease pin|unpin ID               keep a device alive / let it be shut down again
+sim-lease pin|unpin ID               keep a device alive for SIM_LEASE_PIN_HOURS / let it be shut down again
 sim-lease kill ID                    shut a device down now, whoever holds it
 sim-lease shutdown-idle              shut down every booted device without an active lease, now
 sim-lease reap                       run the cleanup once (SimBar does this every 5 min)
@@ -159,6 +160,7 @@ By hand, remove:
   - the `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_HOST_SESSION_ID` environment variables, to know which session is calling;
   - the transcript files under `~/.claude/projects/`, whose modification time is used as the session's activity signal;
   - the `claude://` deep link and the Claude desktop app's session folder (`~/Library/Application Support/Claude/claude-code-sessions`), used to show session names and open them. Opening a session therefore works for sessions run in the Claude desktop app.
+  - for T3 Code, the `T3CODE_THREAD_ID` environment variable, T3's database (`~/.t3/userdata/statev2.sqlite`, read-only) and its `t3code://threads/…` deep link. An update of T3 Code can break session names and links there too.
 - It only works if sessions follow the rule. A session that boots a device itself bypasses the cap; with `SIM_LEASE_ADOPT_UNMANAGED=0` such a device is left alone until a session leases it.
 - A simulator created because all those with the requested name were taken starts empty: apps and data aren't copied, and `acquire` says so. It is kept for later sessions and never deleted automatically; delete it with `xcrun simctl delete UDID` if you don't need it.
 - Physical devices are never touched.

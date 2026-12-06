@@ -15,19 +15,22 @@ struct SettingsView: View {
                     NumberRow(L("Free a device when its session is idle for", "Libérer un appareil quand sa session est inactive depuis"),
                               key: .staleMin, unit: "min")
                     NumberRow(L("Then keep it on for", "Puis le garder allumé pendant"), key: .graceMin, unit: "min")
+                    if config.values[.pinHours] != nil {   // an older installed script has no such setting
+                        NumberRow(L("A pin keeps a device on for", "Une épingle garde un appareil allumé pendant"), key: .pinHours, unit: "h")
+                    }
                 } header: {
                     Text(L("Idle devices", "Appareils inactifs"))
                 } footer: {
-                    Footnote(L("A freed device stays on so the next session can reuse it right away, then it is shut down.",
-                               "Un appareil libéré reste allumé pour que la session suivante le reprenne aussitôt, puis il est éteint."))
+                    Footnote(L("A freed device stays on so the next session can reuse it right away, then it is shut down. A pinned device can still be leased by sessions; its pin lapses after the delay above (0 = never).",
+                               "Un appareil libéré reste allumé pour que la session suivante le reprenne aussitôt, puis il est éteint. Un appareil épinglé peut toujours être pris par une session ; l'épingle expire après le délai ci-dessus (0 = jamais)."))
                 }
                 Section {
                     UnmanagedRows()
                 } header: {
                     Text(L("Devices started by hand", "Appareils démarrés à la main"))
                 } footer: {
-                    Footnote(L("Simulators you open yourself, outside sim-lease. Pinned devices are never shut down.",
-                               "Les simulateurs que vous ouvrez vous-même, hors sim-lease. Les appareils épinglés ne sont jamais éteints."))
+                    Footnote(L("Simulators you open yourself, outside sim-lease. Pinned devices aren't shut down while their pin lasts.",
+                               "Les simulateurs que vous ouvrez vous-même, hors sim-lease. Les appareils épinglés ne sont pas éteints tant que leur épingle dure."))
                 }
             } else {
                 Section { ConfigUnavailable() }

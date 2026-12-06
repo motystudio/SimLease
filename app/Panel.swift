@@ -50,7 +50,7 @@ struct DeviceRow: View {
         return ZStack {
             HStack(spacing: 6) {
                 iconButton(pinned ? "pin.fill" : "pin",
-                           help: pinned ? L("Stop keeping alive", "Ne plus garder allumé") : L("Keep alive: never shut down automatically", "Garder allumé : jamais éteint automatiquement"),
+                           help: pinned ? L("Stop keeping alive", "Ne plus garder allumé") : L("Keep alive: not shut down automatically until the pin lapses", "Garder allumé : pas éteint automatiquement tant que l'épingle dure"),
                            tint: pinned ? .accentColor : nil) { store.togglePin(device) }
                     .offset(y: 1)   // the pin glyph sits high; lines it up with the power icon
                 iconButton(confirmKill ? "power.circle.fill" : "power",
@@ -72,13 +72,18 @@ struct DeviceRow: View {
         .frame(width: 50, height: 22)
     }
 
-    @ViewBuilder func status(_ s: DesktopSession?) -> some View {
+    @ViewBuilder func status(_ s: AppSession?) -> some View {
         if device.live {
             let mins = max(0, (Int(Date().timeIntervalSince1970) - device.lastActive) / 60)
             Text(s?.title ?? "Session \(device.session.prefix(8))").foregroundColor(.blue)
                 + Text(mins > 1 ? L(" · active \(mins) min ago", " · actif il y a \(mins) min") : "")
         } else if store.isPinned(device) {
-            Text(L("Kept alive", "Gardé allumé"))
+            if let m = device.pinLeftMin, m >= 0, device.pinned {
+                let left = m >= 60 ? (m % 60 == 0 ? "\(m / 60) h" : "\(m / 60) h \(String(format: "%02d", m % 60))") : "\(m) min"
+                Text(L("Kept alive · \(left) left", "Gardé allumé · encore \(left)"))
+            } else {
+                Text(L("Kept alive", "Gardé allumé"))
+            }
         } else if device.isUnmanaged {
             Text(L("Unmanaged", "Hors sim-lease") + (device.shutdownInMin >= 0 ? L(" · shuts down in \(device.shutdownInMin) min", " · s'éteint dans \(device.shutdownInMin) min") : ""))
         } else {

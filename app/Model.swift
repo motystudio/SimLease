@@ -8,6 +8,8 @@ let home = FileManager.default.homeDirectoryForCurrentUser.path
 /// The installed script. Debug: `--sim-lease PATH` points SimBar at another copy.
 let simLease = argument("--sim-lease") ?? "\(home)/.claude/bin/sim-lease"
 let desktopSessionsDir = "\(home)/Library/Application Support/Claude/claude-code-sessions"
+/// T3 Code's data: its threads (statev2.sqlite) and this Mac's environment id, which its links need.
+let t3DataDir = "\(ProcessInfo.processInfo.environment["T3CODE_HOME"] ?? "\(home)/.t3")/userdata"
 
 /// The value following `flag` on the command line, if any.
 func argument(_ flag: String) -> String? {
@@ -38,6 +40,8 @@ struct Device: Identifiable, Decodable, Equatable {
     let lastActive: Int
     let shutdownInMin: Int
     let pinned: Bool
+    /// Minutes before the pin lapses, -1 without one or when pins never lapse (older scripts: absent).
+    let pinLeftMin: Int?
 
     var isIOS: Bool { platform == "ios" }
     var isUnmanaged: Bool { session == "unmanaged" || session.isEmpty }
@@ -141,7 +145,25 @@ func formatMemory(_ bytes: UInt64) -> String {
 let isFrench = Locale.preferredLanguages.first?.hasPrefix("fr") ?? false
 func L(_ en: String, _ fr: String) -> String { isFrench ? fr : en }
 
-struct DesktopSession { let localId: String; let title: String; let cwd: String }
+/// A Claude Code session as the app it runs in shows it: its title, and a link that opens it there.
+struct AppSession: Equatable { let title: String; let url: URL }
+
+/// Every session SimBar can name: the Claude desktop app's, and T3 Code's threads.
+struct SessionIndex {
+    var byCLI: [String: AppSession] = [:]     // Claude Code session id -> session
+    var byHost: [String: AppSession] = [:]    // the lease's host: "local_…" (desktop app) or "t3:<thread id>"
+    var t3Sessions: [String: Set<String>] = [:]   // T3 thread id -> the Claude sessions T3 ran it with
+
+    func lookup(_ d: Device) -> AppSession? {
+        if !d.host.isEmpty, let s = byHost[d.host] {
+            // a `claude` started in a T3 thread's terminal inherits the thread id: trust it only
+            // when T3 ran that session in the thread, or hasn't recorded its session yet
+            guard d.host.hasPrefix("t3:"), let known = t3Sessions[String(d.host.dropFirst(3))],
+                  !known.isEmpty, !known.contains(d.session) else { return s }
+        }
+        return byCLI[d.session]
+    }
+}
 
 struct ScriptResult {
     var status: Int32
@@ -200,8 +222,7 @@ func run(_ args: [String]) -> Data { runScript(args).output }
 /// written before it is read back, etc.)
 let commandQueue = DispatchQueue(label: "com.motystudio.simbar.commands")
 
-func scanDesktopSessions() -> [String: DesktopSession] {
-    var map: [String: DesktopSession] = [:]
+func scanDesktopSessions(into index: inout SessionIndex) {
     let fm = FileManager.default
     let paths = (fm.subpaths(atPath: desktopSessionsDir) ?? []).filter { $0.hasSuffix(".json") && $0.contains("local_") }
     for rel in paths {
@@ -211,9 +232,51 @@ func scanDesktopSessions() -> [String: DesktopSession] {
               let local = j["sessionId"] as? String else { continue }
         let cwd = j["cwd"] as? String ?? ""
         let title = (j["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (cwd as NSString).lastPathComponent
-        map[cli] = DesktopSession(localId: local, title: title, cwd: cwd)
+        guard let url = URL(string: "claude://code/continue?session=\(local)&source=simbar") else { continue }
+        let s = AppSession(title: title, url: url)
+        index.byCLI[cli] = s
+        index.byHost[local] = s
     }
-    return map
+}
+
+/// Names the T3 Code threads of these sessions (Claude Code session ids) and thread ids, from
+/// T3's own database, read-only. T3 records which Claude session runs each thread; a lease made
+/// from T3 also carries its thread id (host "t3:<id>"), which covers a resumed session.
+func scanT3Sessions(cliIds: Set<String>, threadIds: Set<String>, into index: inout SessionIndex) {
+    let db = "\(t3DataDir)/statev2.sqlite"
+    guard !(cliIds.isEmpty && threadIds.isEmpty), FileManager.default.fileExists(atPath: db),
+          let env = (try? String(contentsOfFile: "\(t3DataDir)/environment-id", encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty else { return }
+    func list(_ ids: Set<String>) -> String { ids.map { "'\($0.replacingOccurrences(of: "'", with: "''"))'" }.joined(separator: ",") }
+    let native = "CASE WHEN json_valid(p.payload_json) THEN json_extract(p.payload_json, '$.nativeThreadRef.nativeId') END"
+    let sql = """
+        SELECT t.thread_id AS thread, t.title AS title, \(native) AS cli
+        FROM orchestration_v2_projection_threads t
+        LEFT JOIN orchestration_v2_projection_provider_threads p ON p.thread_id = t.thread_id
+        WHERE t.deleted_at IS NULL AND (t.thread_id IN (\(list(threadIds))) OR \(native) IN (\(list(cliIds))))
+        """
+    let path = db.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? db
+    var r = execute("/usr/bin/sqlite3", ["-readonly", "-json", "file:\(path)?mode=ro", sql], timeout: 10)
+    // a read-only connection can't recreate a missing -shm file while T3 is closed
+    if !r.ok { r = execute("/usr/bin/sqlite3", ["-readonly", "-json", "file:\(path)?immutable=1", sql], timeout: 10) }
+    guard r.ok else { NSLog("SimBar: could not read T3 Code's threads: %@", r.error); return }
+    if r.output.isEmpty { return }   // no matching thread: sqlite3 prints nothing
+    guard let rows = try? JSONSerialization.jsonObject(with: r.output) as? [[String: Any]] else {
+        NSLog("SimBar: unexpected output reading T3 Code's threads"); return
+    }
+    // the app's router decodes the path, and some thread ids hold a literal "%"
+    var segment = CharacterSet.urlPathAllowed; segment.remove(charactersIn: "/%")
+    for row in rows {
+        guard let thread = row["thread"] as? String, let title = row["title"] as? String,
+              let tid = thread.addingPercentEncoding(withAllowedCharacters: segment),
+              let url = URL(string: "t3code://threads/\(env)/\(tid)") else { continue }
+        let s = AppSession(title: title.isEmpty ? L("T3 Code thread", "Thread T3 Code") : title, url: url)
+        index.byHost["t3:\(thread)"] = s
+        if let cli = row["cli"] as? String, !cli.isEmpty {
+            index.t3Sessions[thread, default: []].insert(cli)
+            if index.byCLI[cli] == nil { index.byCLI[cli] = s }
+        }
+    }
 }
 
 @MainActor
@@ -234,7 +297,7 @@ final class Store: ObservableObject {
     /// Debug: `--claude-dir DIR` checks (and installs into) a stand-in for ~/.claude.
     nonisolated let setup = Setup(claudeDir: argument("--claude-dir") ?? "\(home)/.claude")
 
-    private var sessions: [String: DesktopSession] = [:]   // cliSessionId -> desktop session
+    private var sessions = SessionIndex()
     private var timer: Timer?
     private var lastReap = Date.distantPast
     private var lastSessionScan = Date.distantPast
@@ -290,10 +353,10 @@ final class Store: ObservableObject {
         for id in ids { pinOverride.removeValue(forKey: id) }
         pending -= 1
         loading = pending > 0
-        // a session missing from the desktop app's metadata (e.g. a terminal session) is
-        // looked up again at most once a minute, not on every refresh
+        // a session SimBar can't name yet (a terminal session, a new thread) is looked up
+        // again at most once a minute, not on every refresh
         if Date().timeIntervalSince(lastSessionScan) >= 60,
-           list.contains(where: { $0.live && sessions[$0.session] == nil }) {
+           list.contains(where: { $0.live && sessions.lookup($0) == nil }) {
             loadSessions()
         }
     }
@@ -325,27 +388,30 @@ final class Store: ObservableObject {
     }
 
     /// The session currently holding the device; nil once it released it or went idle.
-    func session(for d: Device) -> DesktopSession? {
+    func session(for d: Device) -> AppSession? {
         guard d.live else { return nil }
-        if let s = sessions[d.session] { return s }
-        if !d.host.isEmpty { return sessions.values.first { $0.localId == d.host } }
-        return nil
+        return sessions.lookup(d)
     }
 
-    /// Reads the desktop app's session metadata to map CLI session ids to titles / deep links.
+    /// Reads the desktop app's session metadata and T3 Code's threads to name the sessions
+    /// holding devices and link to them.
     func loadSessions() {
-        lastSessionScan = Date()
+        let held = devices.filter { !$0.isUnmanaged && $0.session != "none" }
+        // before the first device list arrives there is nothing to look up in T3: leave the
+        // next refresh free to scan again as soon as it has the list
+        if !held.isEmpty { lastSessionScan = Date() }
+        let cliIds = Set(held.map(\.session))
+        let threadIds = Set(held.compactMap { $0.host.hasPrefix("t3:") ? String($0.host.dropFirst(3)) : nil })
         Task.detached {
-            let map = scanDesktopSessions()
-            await MainActor.run { self.sessions = map; self.objectWillChange.send() }
+            var index = SessionIndex()
+            scanDesktopSessions(into: &index)
+            scanT3Sessions(cliIds: cliIds, threadIds: threadIds, into: &index)
+            let scanned = index
+            await MainActor.run { self.sessions = scanned; self.objectWillChange.send() }
         }
     }
 
-    func open(_ s: DesktopSession) {
-        if let url = URL(string: "claude://code/continue?session=\(s.localId)&source=simbar") {
-            NSWorkspace.shared.open(url)
-        }
-    }
+    func open(_ s: AppSession) { NSWorkspace.shared.open(s.url) }
 
     /// Brings the device's window forward. Android: the emulator's own window.
     /// iOS: Simulator.app on that device; Xcode 27+ has DeviceHub instead, which can't be told which device to show.

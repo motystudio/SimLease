@@ -14,6 +14,7 @@ final class SimLeaseConfig: ObservableObject {
         case graceMin = "SIM_LEASE_GRACE_MIN"
         case adoptUnmanaged = "SIM_LEASE_ADOPT_UNMANAGED"
         case unmanagedGraceMin = "SIM_LEASE_UNMANAGED_GRACE_MIN"
+        case pinHours = "SIM_LEASE_PIN_HOURS"
 
         /// Values the script accepts.
         var range: ClosedRange<Int> {
@@ -21,6 +22,7 @@ final class SimLeaseConfig: ObservableObject {
             case .maxIOS, .maxAndroid: return 0...10
             case .adoptUnmanaged: return 0...1
             case .staleMin, .graceMin, .unmanagedGraceMin: return 1...1440
+            case .pinHours: return 0...720
             }
         }
     }
