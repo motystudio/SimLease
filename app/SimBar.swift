@@ -1,6 +1,7 @@
 // SimBar — menu bar companion for ~/.claude/bin/sim-lease.
 // Shows booted iOS simulators / Android emulators, which Claude session holds each one,
 // jumps to that session, shuts devices down, and runs `sim-lease reap` every 5 minutes.
+// Phones and tablets plugged in by USB are only listed, with who leases them: never acted on.
 //
 // SimBar.swift: the app, its windows and the debug snapshots. Model.swift: devices, the script
 // runner, the Store. Setup.swift: what gets installed into ~/.claude, requirements.
@@ -21,7 +22,7 @@ struct SimBarApp: App {
         MenuBarExtra {
             Panel().environmentObject(store)
         } label: {
-            Image(nsImage: menuBarIcon(count: store.devices.count))
+            Image(nsImage: menuBarIcon(count: store.virtualDevices.count))
         }
         .menuBarExtraStyle(.window)
     }

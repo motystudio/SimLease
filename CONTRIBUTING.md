@@ -17,7 +17,7 @@ The app bundles `bin/sim-lease` and `CLAUDE.snippet.md`; rebuild after changing 
 - `build/SimBar.app/Contents/MacOS/SimBar --snapshot out.png` renders the panel to a PNG and exits.
 - `sim-lease status`, `json`, `config` and `version` only read. `acquire`, `reap`, `kill` and `shutdown-idle` act on the simulators and emulators that are really booted, so try them with no other session running, or on a throwaway simulator.
 - To simulate a session from a terminal, set a made-up session ID: `CLAUDE_CODE_SESSION_ID=test-1 bin/sim-lease acquire ios`, then `CLAUDE_CODE_SESSION_ID=test-1 bin/sim-lease release`. Environment variables override `~/.claude/sim-lease.conf`, so caps and delays can be set per command without editing your config.
-- Never write code that touches physical devices: only simulators and `emulator-*` serials are in scope.
+- Never write code that acts on physical devices. They may only be listed with read-only commands run on the Mac (`adb devices -l`, `xcrun devicectl list devices`) and leased (a file under `~/.claude/sim-leases/.physical/`). No `adb -s` on a phone, no devicectl action, and every shutdown, pin or cleanup must check that the ID is a simulator UDID or an `emulator-*` serial. Tests use the stubs in `tests/run.sh`, never a real phone.
 
 ## Style
 

@@ -8,14 +8,18 @@
 # 5 minutes and every `acquire` runs first. A SessionEnd hook calls `release-session`.
 #
 #   sim-lease acquire ios|android [--name NAME] [--wait SECS]   -> prints UDID / adb serial
+#   sim-lease acquire ios|android --physical|--serial ID [--wait SECS]
+#                                   lease a phone or tablet plugged in by USB (only when asked for:
+#                                   never handed out by default, never counted in the caps)
 #   sim-lease release [ID]          release this session's lease(s) (device kept warm for reuse)
 #   sim-lease release-session SID   release every lease of a session (SessionEnd hook)
 #   sim-lease reap                  shut down devices nobody is using
-#   sim-lease status                show booted devices and their leases
+#   sim-lease status                show booted devices, phones plugged in by USB, and their leases
 #   sim-lease shutdown-idle         shut down every booted device without a live lease, now
 #   sim-lease kill ID               shut down one device now
 #   sim-lease pin|unpin ID          keep a device alive: not shut down automatically for SIM_LEASE_PIN_HOURS
-#   sim-lease json                  booted devices + leases as JSON (menu bar app)
+#   sim-lease json [--physical]     booted devices + leases as JSON (menu bar app); --physical adds
+#                                   the phones plugged in by USB
 #   sim-lease config [json]         show the settings (json: effective values, menu bar app)
 #   sim-lease config set KEY VALUE  write KEY=VALUE to the config file (exit 2 if invalid)
 #   sim-lease config reset [KEY]    remove KEY (default: every setting) from the config file
@@ -30,6 +34,11 @@
 #   SIM_LEASE_UNMANAGED_GRACE_MIN=30   (0 = leave them alone unless a session leases them)
 #   SIM_LEASE_PIN_HOURS=12     a pin lapses after this many hours (0 = never, up to 720)
 #   SIM_LEASE_BOOT_TIMEOUT_SEC=600   (env only) how long `acquire` waits for a simulator to boot
+#   SIM_LEASE_DISCOVERY_TIMEOUT_SEC=10  (env only) how long listing the physical devices may take
+#
+# Physical devices are only ever listed (`adb devices -l`, `xcrun devicectl list devices`, both
+# read on the Mac) and leased: sim-lease never sends anything to a phone, never shuts one down,
+# pins, adopts or cleans it, whatever the command.
 
 set -u
 SIM_LEASE_VERSION=1.2.0
@@ -97,6 +106,7 @@ ADOPT=$SIM_LEASE_ADOPT_UNMANAGED
 UNMANAGED_GRACE_MIN=$SIM_LEASE_UNMANAGED_GRACE_MIN
 PIN_HOURS=$SIM_LEASE_PIN_HOURS
 BOOT_TIMEOUT=${SIM_LEASE_BOOT_TIMEOUT_SEC:-600}; [[ "$BOOT_TIMEOUT" =~ ^[0-9]+$ ]] || BOOT_TIMEOUT=600
+DISCOVERY_TIMEOUT=${SIM_LEASE_DISCOVERY_TIMEOUT_SEC:-10}; [[ "$DISCOVERY_TIMEOUT" =~ ^[1-9][0-9]?$ ]] || DISCOVERY_TIMEOUT=10
 
 DIR="$HOME/.claude/sim-leases"
 LOCK="$DIR/.lock"
@@ -159,7 +169,8 @@ unlock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && { rm -f "$LOCK/pid"; r
 # key = UDID on iOS, AVD name on Android). It counts only while that process is alive, and not past
 # the longest a boot and the wait for the lock can last, in case that PID now is another process.
 BOOTRES=""
-trap 'unlock; [ -z "$BOOTRES" ] || rm -f "$BOOTRES"' EXIT
+DCTMP=""   # devicectl's JSON output while it is being read
+trap 'unlock; [ -z "$BOOTRES" ] || rm -f "$BOOTRES"; [ -z "$DCTMP" ] || rm -f "$DCTMP"' EXIT
 reservations() {
   local f
   for f in "$DIR"/.boot.*; do
@@ -271,9 +282,12 @@ prune() { # (after scan, under the lock) drop leases of devices that are gone or
     if [ -z "$line" ]; then drop "$id"   # already shut down
     elif ! lease_matches "$id" "${line#+}"; then log "drop stale lease $p $id ($(lget "$id" name), now runs ${line#+})"; drop "$id"; fi
   done
+  phys_prune
 }
 shutdown_dev() { # id platform  (keeps the lease if the device didn't actually stop)
   local ok=0
+  # only a simulator UDID or an emulator serial can be shut down: never a phone, whatever a lease says
+  is_virtual_id "$2" "$1" || { log "refused to shut down $2 $1: not a simulator or emulator"; return 1; }
   if [ "$2" = ios ]; then xcrun simctl shutdown "$1" >/dev/null 2>&1 || ok=$?
   elif [ -n "$ADB" ]; then "$ADB" -s "$1" emu kill >/dev/null 2>&1 || ok=$?
   else ok=127; fi
@@ -334,6 +348,161 @@ boot_android() { # avd -> serial
   die "emulator $avd did not finish booting in 4 min"
 }
 
+# --- physical devices: listed and leased, never acted on -----------------------
+# Discovery only reads what the Mac knows: `adb devices -l` (USB devices: a `usb:` field, so no
+# ip:port or mDNS serial) and `xcrun devicectl list devices` (wired iPhones and iPads). No command
+# is ever sent to a phone (no `adb -s`, no devicectl action). Their leases are files in
+# $DIR/.physical/<platform>-<id>: a dot folder, which versions without physical devices skip.
+PHYS="$DIR/.physical"
+SIM_UDID_RE='^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$'
+is_virtual_id() { # platform id -> 0 if it can only be a simulator UDID / emulator serial
+  if [ "$1" = ios ]; then [[ "$2" =~ $SIM_UDID_RE ]]; else [[ "$2" =~ ^emulator-[0-9]+$ ]]; fi
+}
+valid_phys_id() { # platform id -> 0 if it is the shape of a phone's id (iOS: 8-16 or 40 hex digits)
+  case "$1" in
+    ios)     [[ "$2" =~ ^([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40})$ ]] ;;
+    android) [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && [[ "$2" != emulator-* ]] ;;
+    *)       return 1 ;;
+  esac
+}
+bounded() { # secs cmd... -> cmd's status; 124 if it ran out of time, then it is stopped (its PID only)
+  local s=$1 p i; shift
+  "$@" & p=$!
+  for ((i = 0; i < s * 10; i++)); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$p" 2>/dev/null; then
+    pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null
+    for ((i = 0; i < 10; i++)); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$p" 2>/dev/null && { pkill -KILL -P "$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; }
+    wait "$p" 2>/dev/null; return 124
+  fi
+  wait "$p"
+}
+android_physical() { # "android<TAB>serial<TAB>model<TAB>state<TAB>usb", USB devices only
+  local out
+  [ -n "$ADB" ] || return 0
+  out=$(bounded "$DISCOVERY_TIMEOUT" "$ADB" devices -l 2>/dev/null) || { log "adb devices -l failed or timed out"; return 0; }
+  printf '%s\n' "$out" | awk '$1 !~ /^emulator-/ && $1 !~ /:/ && NF >= 3 {
+      usb = 0; model = ""; st = $2; if (st == "no") st = "no-permissions"; if (st == "device") st = "available"
+      for (i = 3; i <= NF; i++) { if ($i ~ /^usb:/) usb = 1; if ($i ~ /^model:/) { model = substr($i, 7); gsub(/_/, " ", model) } }
+      if (usb) print "android\t" $1 "\t" (model == "" ? "Android device" : model) "\t" st "\tusb" }'
+}
+ios_physical() { # "ios<TAB>udid<TAB>name<TAB>state<TAB>usb", wired iPhones and iPads only
+  local f
+  has_simctl && [ -n "$JQ" ] || return 0
+  xcrun -f devicectl >/dev/null 2>&1 || return 0
+  f=$DCTMP; [ -n "$f" ] || return 0   # made by phys_scan, so the EXIT trap can remove it
+  if bounded "$DISCOVERY_TIMEOUT" xcrun devicectl list devices --quiet --timeout "$DISCOVERY_TIMEOUT" --json-output "$f" >/dev/null 2>&1; then
+    # `properties` since Xcode 27, the older keys before
+    "$JQ" -r '.result.devices[]? | (.properties // {}) as $n
+      | { reality: ($n.hardware.reality // .hardwareProperties.reality), platform: ($n.hardware.platform // .hardwareProperties.platform),
+          transport: ($n.connection.transportType // .connectionProperties.transportType),
+          pairing: ($n.connection.pairingState // .connectionProperties.pairingState),
+          tunnel: ($n.connection.state // .connectionProperties.tunnelState),
+          devmode: ($n.state.developerModeStatus // .deviceProperties.developerModeStatus),
+          boot: ($n.state.bootState // .deviceProperties.bootState), udid: ($n.hardware.udid // .hardwareProperties.udid // ""),
+          name: ($n.state.name // .deviceProperties.name // $n.hardware.marketingName // .hardwareProperties.marketingName // "iPhone") }
+      | select(.reality == "physical" and .platform == "iOS" and .transport == "wired")
+      | (if .pairing != "paired" then "unpaired" elif .devmode == "disabled" then "developer-mode-off"
+         elif .tunnel == "unavailable" then "unavailable" elif (.boot // "booted") != "booted" then "not-booted" else "available" end) as $st
+      | "ios\t\(.udid)\t\(.name | gsub("[\t\r\n]"; " "))\t\($st)\tusb"' "$f" 2>/dev/null
+  else log "devicectl list devices failed or timed out"; fi
+}
+phys_scan() { # LIST_phys: "platform<TAB>id<TAB>name<TAB>state<TAB>connection" of the devices plugged in by USB.
+  # An id that isn't the shape of a phone's is skipped; one seen twice (two devices, or an Android
+  # serial equal to an iPhone's UDID) is listed as "id-conflict", which nobody can lease.
+  local raw p id name st conn
+  find "$DIR" -maxdepth 1 -name '.devicectl.*' -mmin +10 -delete 2>/dev/null   # left by a killed run
+  DCTMP=$(mktemp "$DIR/.devicectl.XXXXXX" 2>/dev/null) || DCTMP=""
+  raw=$(android_physical; ios_physical)
+  rm -f "$DCTMP"; DCTMP=""
+  LIST_phys=$(while IFS=$'\t' read -r p id name st conn; do
+      [ -n "$id" ] || continue
+      [ "$p" = ios ] && id=$(printf '%s' "$id" | tr a-f A-F)
+      valid_phys_id "$p" "$id" || { log "ignored a physical $p device with an unexpected id"; continue; }
+      printf '%s\t%s\t%s\t%s\t%s\n' "$p" "$id" "$name" "$st" "$conn"
+    done <<< "$raw" | awk -F'\t' -v OFS='\t' '{ l[NR] = $0; k = toupper($2); n[k]++ }
+      END { for (i = 1; i <= NR; i++) { split(l[i], f, "\t"); if (n[toupper(f[2])] > 1) f[4] = "id-conflict"
+            print f[1], f[2], f[3], f[4], f[5] } }' | sort -t$'\t' -k1,1 -k2,2)
+}
+phys_leases() { ls "$PHYS" 2>/dev/null | grep -E '^(ios|android)-' | grep -vE '\.tmp\.[0-9]+$'; }   # lease file names (not a write cut short)
+phys_write() { # platform id name: this session's lease, written whole (under the lock)
+  local f="$PHYS/$1-$2"
+  mkdir -p "$PHYS"
+  printf 'platform=%s\nname=%s\nsession=%s\nsince=%s\nreleased_at=\nhost=%s\nphysical=1\n' "$1" "$3" "$SID" "$(now)" "$HOST_SID" > "$f.tmp.$$" \
+    && mv -f "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; die "cannot write $f"; }
+}
+phys_prune() { # (under the lock) a lease whose session went idle expires; an unplugged device keeps its lease until then
+  local f
+  for f in $(phys_leases); do
+    lease_live ".physical/$f" && continue
+    rm -f "${PHYS:?}/$f"; log "physical lease expired: ${f%%-*} ${f#*-} ($(lget ".physical/$f" session))"
+  done
+}
+phys_known() { # id -> 0 if it is a physical device plugged in now or leased (needs phys_scan)
+  local u; u=$(printf '%s' "$1" | tr a-z A-Z)
+  printf '%s\n' "$LIST_phys" | awk -F'\t' -v u="$u" 'toupper($2) == u {f=1} END {exit !f}' && return 0
+  phys_leases | awk -v u="$u" '{ i = $0; sub(/^[a-z]+-/, "", i) } toupper(i) == u {f=1} END {exit !f}'
+}
+refuse_physical() { # id: exits when it names a physical device
+  is_virtual_id ios "$1" || is_virtual_id android "$1" && return 0   # the shape of a simulator / emulator id
+  if valid_phys_id ios "$1" || { phys_scan; phys_known "$1"; }; then
+    log "refused $cmd $1: physical device"
+    die "$1 is a physical device: sim-lease never shuts down, pins or cleans a phone, it only leases it (acquire --serial, release)" 2
+  fi
+}
+
+acquire_physical() { # platform [id] wait: a phone plugged in by USB, only when asked for by --physical or --serial
+  local p=$1 want=$2 wait=$3 deadline pass lp id name st conn rel owner busy found why held
+  deadline=$(( $(now) + wait ))
+  while :; do
+    phys_scan   # outside the lock: devicectl can take seconds
+    lock; phys_prune
+    busy=0 found=0 why="" held=0
+    # 1. the one this session holds (several: the first available, by id), else 2. a free one.
+    # Without --serial, a session that holds one which is briefly not ready (an adb reconnect)
+    # waits for it rather than taking a second phone.
+    for pass in mine free; do
+      while IFS=$'\t' read -r lp id name st conn; do
+        [ "$lp" = "$p" ] && { [ -z "$want" ] || [ "$id" = "$want" ]; } || continue
+        found=1; rel=".physical/$p-$id"
+        owner=""; [ -f "$DIR/$rel" ] && lease_live "$rel" && owner=$(lget "$rel" session)
+        if [ "$pass" = mine ]; then
+          [ "$owner" = "$SID" ] || continue
+          held=1
+          [ "$st" = available ] || { why="$id is plugged in but $st"; continue; }
+          touch "$DIR/$rel"; unlock; echo "$id"; return 0
+        fi
+        [ "$held" = 0 ] || [ -n "$want" ] || continue
+        [ -z "$owner" ] || { [ "$owner" = "$SID" ] || busy=1; continue; }
+        [ "$st" = available ] || { why="$id is plugged in but $st"; continue; }
+        phys_write "$p" "$id" "$name"; log "lease physical $p $id ($name) -> $SID"
+        unlock; echo "$id"; return 0
+      done <<< "$LIST_phys"
+    done
+    unlock
+    if [ "$(now)" -ge "$deadline" ]; then
+      if [ "$busy" = 1 ]; then
+        echo "sim-lease: ${want:-every physical $p device} is in use by another session:" >&2; status >&2
+        echo "Retry with --wait 300. If it stays busy, tell the user the test is blocked." >&2
+        exit 3
+      fi
+      if [ -n "$why" ]; then
+        case "$why" in
+          *unauthorized) why+=": unlock it and accept the USB debugging prompt" ;;
+          *unpaired) why+=": unlock it and tap Trust" ;;
+          *developer-mode-off) why+=": turn on Developer Mode in Settings > Privacy & Security" ;;
+        esac
+        die "$why"
+      fi
+      if [ "$found" = 0 ] && [ -n "$want" ] && [ -f "$PHYS/$p-$want" ] && [ "$(lget ".physical/$p-$want" session)" = "$SID" ]; then
+        die "$want is not plugged in by USB: your lease is kept until it expires; plug it back in, then run acquire again"
+      fi
+      die "no physical $p device ${want:+'$want' }plugged in by USB (see \`sim-lease status\`; network and wireless devices aren't leased)"
+    fi
+    sleep 2
+  done
+}
+
 # --- commands ----------------------------------------------------------------
 reap() { # (under the lock)
   local id p s idle_since grace ok list name gone=" "
@@ -385,21 +554,33 @@ make_room() { # platform: true if a device can boot under the cap, freeing a slo
 }
 
 acquire() {
-  local p="${1:-}" want="" wait=0 id name n max deadline list held pick key tmpl
+  local p="${1:-}" want="" wait=0 physical=0 serial="" id name n max deadline list held pick key tmpl
   shift || true
-  [ "$p" = ios ] || [ "$p" = android ] || die "usage: sim-lease acquire ios|android [--name NAME] [--wait SECS]"
+  [ "$p" = ios ] || [ "$p" = android ] || die "usage: sim-lease acquire ios|android [--name NAME | --physical | --serial ID] [--wait SECS]"
   while [ $# -gt 0 ]; do case "$1" in
     --name) [ -n "${2:-}" ] || die "--name needs a value"; want="$2"; shift 2;;
     --wait) [[ "${2:-}" =~ ^[0-9]+$ ]] || die "--wait needs a number of seconds"; wait="$2"; shift 2;;
+    --physical) physical=1; shift;;
+    --serial) [ -n "${2:-}" ] || die "--serial needs a device id" 2; serial="$2"; physical=1; shift 2;;
     *) die "unknown arg $1";;
   esac; done
+  if [ "$physical" = 1 ]; then
+    [ -z "$want" ] || die "--name is for simulators and emulators; a physical device is chosen with --serial ID" 2
+    if [ -n "$serial" ]; then
+      [ "$p" = ios ] && serial=$(printf '%s' "$serial" | tr a-f A-F)
+      is_virtual_id "$p" "$serial" && die "$serial is a simulator or emulator, not a physical device: use --name, or acquire without --serial" 2
+      valid_phys_id "$p" "$serial" || die "'$serial' is not a USB $p device id (network devices aren't leased)" 2
+    fi
+  fi
   [ -n "$SID" ] || die "CLAUDE_CODE_SESSION_ID not set; run from a Claude Code session"
   [ "$p" = ios ] && need_simctl
+  [ "$p" = android ] && [ "$physical" = 1 ] && need_adb
   # caches this session's transcript path; without one the lease lives only on acquire calls
   if [ "$(session_last_active "$SID")" = 0 ] && ! grep -qxF "$SID" "$DIR/.warned" 2>/dev/null; then
     echo "$SID" >> "$DIR/.warned"
     echo "sim-lease: warning: this session's transcript wasn't found under ~/.claude/projects; run acquire again at least every $STALE_MIN min to keep the lease alive" >&2
   fi
+  [ "$physical" = 1 ] && { acquire_physical "$p" "$serial" "$wait"; return; }
   max=$MAX_IOS; [ "$p" = android ] && max=$MAX_ANDROID
   deadline=$(( $(now) + wait ))
   while :; do
@@ -473,19 +654,30 @@ acquire() {
 }
 
 release() { # [id] [session]  (device stays booted GRACE_MIN so the next session can reuse it)
-  local id s="${2:-$SID}"
+  local id f s="${2:-$SID}" want="${1:-}"
   [ -n "$s" ] || die "no session id"
-  lock
+  lock; phys_prune
   for id in $(leases); do
     [ "$(lget "$id" session)" = "$s" ] || continue
-    [ -z "${1:-}" ] || [ "$id" = "$1" ] || continue
+    [ -z "$want" ] || [ "$id" = "$want" ] || continue
     lwrite "$id" "$(lget "$id" platform)" "$(lget "$id" name)" none "$(now)"; log "release $id from $s"
+    echo "released $id"
+  done
+  # a physical device's lease is simply removed: nothing to keep warm. Only its owner can release it.
+  for f in $(phys_leases); do
+    id=${f#*-}
+    [ -z "$want" ] || [ "$(printf '%s' "$id" | tr a-z A-Z)" = "$(printf '%s' "$want" | tr a-z A-Z)" ] || continue
+    if [ "$(lget ".physical/$f" session)" != "$s" ]; then
+      [ -z "$want" ] || die "$id is leased by another session: only its owner can release it (it expires once that session is idle $STALE_MIN min)"
+      continue
+    fi
+    rm -f "${PHYS:?}/$f"; log "release physical ${f%%-*} $id from $s"
     echo "released $id"
   done
 }
 
 status() {
-  local p id name s ra info list
+  local p id name s ra info list st conn rel
   RES=$(reservations); scan
   for p in ios android; do
     list="LIST_$p"
@@ -499,14 +691,36 @@ status() {
       printf '%-8s %-38s %-26s %s\n' "$p" "$id" "$name" "$info"
     done <<< "${!list}"
   done
+  phys_scan
+  while IFS=$'\t' read -r p id name st conn; do
+    [ -n "$id" ] || continue
+    rel=".physical/$p-$id"; s=""; [ -f "$DIR/$rel" ] && lease_live "$rel" && s=$(lget "$rel" session)
+    info="physical, $(echo "$conn" | tr a-z A-Z), "
+    if [ -n "$s" ]; then info+="leased by $s (active $(( ($(now) - $(lease_last_active "$rel"))/60 )) min ago)$([ "$st" = available ] || echo ", $st")"
+    elif [ "$st" = available ]; then info+="free"
+    else info+="$st"; fi
+    printf '%-8s %-38s %-26s %s\n' "$p" "$id" "$name" "$info"
+  done <<< "$(phys_rows)"
+}
+
+phys_rows() { # (after phys_scan) the devices plugged in, then those leased but unplugged ("disconnected")
+  local f p id
+  printf '%s\n' "$LIST_phys"
+  for f in $(phys_leases); do
+    p=${f%%-*}; id=${f#*-}
+    printf '%s\n' "$LIST_phys" | awk -F'\t' -v p="$p" -v i="$id" '$1 == p && $2 == i {f=1} END {exit !f}' && continue
+    printf '%s\t%s\t%s\tdisconnected\tusb\n' "$p" "$id" "$(lget ".physical/$f" name)"
+  done
 }
 
 # one JSON object per booted device, for the menu bar app. Also drops leases of devices that
 # are gone or replaced, unless another command holds the lock (never waits for it).
-json() {
-  local p id name s live last ra grace left pin pinleft host list
+json() { # [--physical]: also the phones plugged in by USB (with extra keys). Opt-in, so a SimBar
+  # that predates physical devices doesn't show them as simulators it could shut down.
+  local p id name s live last ra grace left pin pinleft host list st conn rel phys=0
+  case "${1:-}" in "") ;; --physical) phys=1 ;; *) die "usage: sim-lease json [--physical]" 2 ;; esac
   if try_lock; then scan; prune; unlock; else scan; fi
-  for p in ios android; do
+  { for p in ios android; do
     list="LIST_$p"
     while IFS=$'\t' read -r id name; do
       [ -n "$id" ] || continue
@@ -530,13 +744,31 @@ json() {
         --argjson pinleft "$pinleft" \
         '{platform:$p, id:$id, name:$name, session:$s, host:$host, live:$live, lastActive:$last, shutdownInMin:$left, pinned:$pin, pinLeftMin:$pinleft}'
     done <<< "${!list}"
-  done | "$JQ" -s .
+  done
+  # physical devices: never shut down nor pinned (shutdownInMin and pinLeftMin -1), only leased
+  [ "$phys" = 1 ] && phys_scan
+  while IFS=$'\t' read -r p id name st conn; do
+    [ -n "$id" ] || continue
+    rel=".physical/$p-$id"; s=""; host=""; last=0; live=false
+    if [ -f "$DIR/$rel" ] && lease_live "$rel"; then s=$(lget "$rel" session); host=$(lget "$rel" host); last=$(lease_last_active "$rel"); live=true; fi
+    "$JQ" -nc --arg p "$p" --arg id "$id" --arg name "$name" --arg s "$s" --arg host "$host" --arg st "$st" --arg conn "$conn" \
+      --argjson live "$live" --argjson last "$last" \
+      '{platform:$p, id:$id, name:$name, session:$s, host:$host, live:$live, lastActive:$last, shutdownInMin:-1, pinned:false, pinLeftMin:-1,
+        physical:true, connection:$conn, state:$st, available:($st == "available")}'
+  done <<< "$([ "$phys" = 1 ] && phys_rows)"
+  } | "$JQ" -s .
 }
 
 pin_dev() { # on|off id
   local id="${2:?usage: sim-lease pin|unpin ID}" p=android name="" key
+  refuse_physical "$id"
   echo "$id" | grep -qiE '^[0-9a-f-]{36}$' && { p=ios; id=$(echo "$id" | tr a-f A-F); }
   [ "$p" = android ] && name=$(android_booted | awk -F'\t' -v s="$id" '$1==s{print $2}')
+  # a pin is only for a simulator UDID, an emulator serial or an AVD this Mac has: never a phone,
+  # even one unplugged or not listed in time
+  if [ "$1" = on ] && ! is_virtual_id "$p" "$id" && ! { [ -n "$EMULATOR" ] && "$EMULATOR" -list-avds 2>/dev/null | grep -qxF -- "$id"; }; then
+    die "$id is not a simulator UDID, an emulator serial or an AVD name" 2
+  fi
   key=$(pin_key "$id" "$p" "${name:-$id}")   # Android: accepts the serial or the AVD name
   lock; [ -f "$PINS" ] || : > "$PINS"; pins_rewrite "$key" || die "could not update $PINS"
   if [ "$1" = on ]; then printf '%s\t%s\n' "$key" "$(now)" >> "$PINS"; log "pin $key"
@@ -544,9 +776,11 @@ pin_dev() { # on|off id
   else log "unpin $key"; echo "unpinned $key"; fi
 }
 
-kill_dev() { # id — shut down now, whoever holds it
+kill_dev() { # id — shut down now, whoever holds it (a simulator or an emulator, never a phone)
   local id="${1:?usage: sim-lease kill ID}" p=android
+  refuse_physical "$id"
   echo "$id" | grep -qiE '^[0-9a-f-]{36}$' && { p=ios; id=$(echo "$id" | tr a-f A-F); }
+  is_virtual_id "$p" "$id" || die "$id is not a simulator UDID or an emulator serial (emulator-NNNN)" 2
   if [ "$p" = ios ]; then need_simctl; else need_adb; fi
   lock; shutdown_dev "$id" "$p" || die "could not shut down $id"; echo "shut down $id"
 }
@@ -631,7 +865,7 @@ case "$cmd" in
     [ -n "$s" ] && release "" "$s" >/dev/null; exit 0 ;;
   reap) lock; reap ;;
   status) status ;;
-  json) json ;;
+  json) json "${1:-}" ;;
   kill) kill_dev "${1:-}" ;;
   pin) pin_dev on "${1:-}" ;;
   unpin) pin_dev off "${1:-}" ;;

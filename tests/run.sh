@@ -22,6 +22,11 @@ cat > "$T/bin/xcrun" <<'EOF'
 #!/bin/bash
 S=$SL_STATE; echo "xcrun $*" >> "$S/calls"
 [ "$1" = -f ] && { echo /stub/simctl; exit 0; }
+if [ "$1" = devicectl ]; then   # only `list devices` is served; anything else is logged, then fails
+  [ "$2 $3" = "list devices" ] || exit 1
+  while [ -f "$S/hangdc" ]; do sleep 0.2; done
+  while [ $# -gt 0 ]; do [ "$1" = --json-output ] && cp "$S/iosdev" "$2"; shift; done; exit 0
+fi
 [ "$1" = simctl ] && shift
 set_state() { awk -F'\t' -v OFS='\t' -v u="$1" -v st="$2" '$1==u{$3=st}1' "$S/ios" > "$S/ios.t"; mv "$S/ios.t" "$S/ios"; }
 case "$1 $2" in
@@ -36,7 +41,13 @@ EOF
 cat > "$T/sdk/platform-tools/adb" <<'EOF'
 #!/bin/bash
 S=$SL_STATE; echo "adb $*" >> "$S/calls"
-if [ "$1" = devices ]; then echo "List of devices attached"; awk -F'\t' 'NF {print $1 "\tdevice"}' "$S/android"; exit 0; fi
+if [ "$1" = devices ]; then   # emulators from $S/android, phones and network devices from $S/usb ("serial<TAB>state fields...")
+  [ "$2" = -l ] && while [ -f "$S/hangadb" ]; do sleep 0.2; done
+  echo "List of devices attached"
+  if [ "$2" = -l ]; then awk -F'\t' 'NF {print $1 "\tdevice product:sdk_gphone64 model:sdk_gphone64 transport_id:1"}' "$S/android"; cat "$S/usb"
+  else awk -F'\t' 'NF {print $1 "\tdevice"}' "$S/android"; awk -F'\t' 'NF {split($2, f, " "); print $1 "\t" f[1]}' "$S/usb"; fi
+  exit 0
+fi
 s=$2; shift 2
 case "$*" in
   "emu avd name") awk -F'\t' -v s="$s" '$1==s {print $2; print "OK"}' "$S/android" ;;
@@ -62,8 +73,14 @@ run_to() { # secs cmd... -> runs sl in the background, 124 if still running afte
   wait $p
 }
 reset() { # ios lines "udid name state", android lines "serial avd"
-  rm -rf "$D" "$H/.claude/projects" "$S/hang" "$S/hanglist" "$S/noxcode" "$S/race" "$S/nocreate" "$S/memgb" "$S/nomem"; mkdir -p "$D" "$H/.claude/projects/p"; X=""; : > "$S/calls"
+  rm -rf "$D" "$H/.claude/projects" "$S/hang" "$S/hanglist" "$S/hangadb" "$S/hangdc" "$S/noxcode" "$S/race" "$S/nocreate" "$S/memgb" "$S/nomem"; mkdir -p "$D" "$H/.claude/projects/p"; X=""; : > "$S/calls"
   printf '%s\n' "$U1	iPhone 17 Pro	Booted" "$U2	iPhone 17	Shutdown" > "$S/ios"; : > "$S/android"; printf 'Pixel_A\nPixel_B\n' > "$S/avds"
+  : > "$S/usb"; iosdev < /dev/null
+}
+iosdev() { # lines "udid name reality platform transport pairing tunnel boot", tab-separated: devicectl's JSON (Xcode 27)
+  /usr/bin/jq -Rn '{result: {devices: [inputs | select(length > 0) | split("\t") | {identifier: "x", properties: {
+    hardware: {udid: .[0], marketingName: .[1], reality: .[2], platform: .[3]},
+    connection: {transportType: .[4], pairingState: .[5], state: .[6]}, state: {name: .[1], bootState: .[7]}}}]}}' > "$S/iosdev"
 }
 ago() { local m=$1; shift; touch -t "$(date -r $(( $(date +%s) - m * 60 )) +%Y%m%d%H%M.%S)" "$@"; }   # minutes file...
 lease() { # id platform name session [minutes ago] [released_at]
@@ -71,7 +88,7 @@ lease() { # id platform name session [minutes ago] [released_at]
   ago "${5:-0}" "$D/$1"
 }
 transcript() { mkdir -p "$(dirname "$H/.claude/projects/p/$1")"; touch "$H/.claude/projects/p/$1"; ago "${2:-0}" "$H/.claude/projects/p/$1"; }   # path [minutes ago]
-jf() { sl json | /usr/bin/jq -r "$1"; }   # json field query
+jf() { sl json --physical | /usr/bin/jq -r "$1"; }   # json field query
 pass=0 fail=0
 check() { if eval "$2"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1"; fi; }
 
@@ -282,5 +299,121 @@ reset; sed -i '' "s/	Booted$/	Shutdown/" "$S/ios"; transcript $ME.jsonl 0; X="CL
 check "the desktop app's session id wins" '[ "$(jf ".[0].host")" = "local_7" ]'
 reset; sed -i '' "s/	Booted$/	Shutdown/" "$S/ios"; transcript $ME.jsonl 0; X="CLAUDE_CODE_ENTRYPOINT=cli T3CODE_THREAD_ID=thread-42"; sl acquire ios > /dev/null 2>&1
 check "a session that only inherited the thread id doesn't record it" '[ "$(jf ".[0].host")" = "" ]'
+
+echo "== 12. physical devices: listed and leased, never acted on"
+R=R3CRA0413MM P1=00008101-001A2B3C4D5E001E P2=00008120-0011223344556677
+phones() { # the S21 by USB, plus devices that must never be offered: network, mDNS, unauthorized
+  printf '%s\n' "$R	device usb:1-1 product:p3sxeea model:SM_G998B device:p3s transport_id:3" \
+    "192.168.1.20:5555	device product:x model:Net_Phone transport_id:4" \
+    "adb-ABC123-xyz._adb-tls-connect._tcp	device product:x model:Mdns_Phone transport_id:5" \
+    "UNAUTH42	unauthorized usb:1-2 transport_id:6" > "$S/usb"
+  printf '%s\n' "$P1	Test iPhone	physical	iOS	wired	paired	connected	booted" \
+    "$P2	Wifi iPhone	physical	iOS	localNetwork	paired	connected	booted" \
+    "$U1	iPhone 17 Pro	simulated	iOS	sameMachine	paired	connected	booted" | iosdev
+}
+other() { local o=$ME; ME=$1; shift; "$@"; local rc=$?; ME=$o; return $rc; }   # session cmd...
+nohw() { ! grep -qE "adb -s ($R|UNAUTH42|192\.168|adb-ABC)|xcrun devicectl [^l]|xcrun devicectl list [^d]|$P1.*(shutdown|boot|erase|install)" "$S/calls"; }
+
+reset; phones; transcript $ME.jsonl 0
+check "json lists the USB phone and the wired iPhone, with their state" '[ "$(jf "[.[] | select(.physical) | \"\(.platform) \(.id) \(.state) \(.connection)\"] | join(\",\")")" = "android $R available usb,android UNAUTH42 unauthorized usb,ios $P1 available usb" ]'
+check "json: network, mDNS, Wi-Fi and simulators are not physical devices" '! sl json --physical | grep -qE "192\.168|adb-ABC|Wifi iPhone" && [ "$(jf "[.[] | select(.physical) | .id] | index(\"$U1\")")" = null ]'
+check "json: physical entries can't be pinned nor shut down; virtual keys unchanged" '[ "$(jf "[.[] | select(.physical) | \"\(.pinned) \(.shutdownInMin) \(.pinLeftMin)\"] | unique | join(\",\")")" = "false -1 -1" ] && [ "$(jf ".[] | select(.physical | not) | keys | join(\",\")")" = "host,id,lastActive,live,name,pinLeftMin,pinned,platform,session,shutdownInMin" ]'
+check "plain json (SimBar 1.2.0 and older) leaves phones out" '[ "$(sl json | /usr/bin/jq "[.[] | select(.physical)] | length")" = 0 ] && ! sl json | grep -q "$R"'
+check "status shows them as physical" 'sl status | grep "$R" | grep -q "physical, USB, free" && sl status | grep "UNAUTH42" | grep -q unauthorized'
+out=$(sl acquire android 2>/dev/null)
+check "plain acquire android never picks the phone: it boots an emulator" '[ "$out" = emulator-5554 ] && [ ! -d "$D/.physical" ]'
+out=$(sl acquire ios 2>/dev/null)
+check "plain acquire ios never picks the iPhone" '[ "$out" = $U1 ]'
+check "no command was sent to a phone" 'nohw'
+
+reset; phones; transcript $ME.jsonl 0
+out=$(sl acquire android --physical 2>/dev/null); rc=$?
+check "acquire android --physical leases the USB phone" '[ $rc = 0 ] && [ "$out" = $R ] && grep -q "session=$ME" "$D/.physical/android-$R" && grep -q physical=1 "$D/.physical/android-$R"'
+out=$(sl acquire android --serial $R 2>/dev/null); rc=$?
+check "acquire again: the same phone (idempotent)" '[ $rc = 0 ] && [ "$out" = $R ] && [ "$(ls "$D/.physical" | wc -l | tr -d " ")" = 1 ]'
+check "json: leased by this session, live" '[ "$(jf ".[] | select(.id==\"$R\") | \"\(.session) \(.live)\"")" = "$ME true" ]'
+other s2 run_to 10 acquire android --physical; rc=$?
+check "another session: busy (exit 3), the lease keeps its owner" '[ $rc = 3 ] && grep -q "in use by another session" "$T/err" && grep -q "session=$ME" "$D/.physical/android-$R"'
+other s2 run_to 10 acquire android --serial UNAUTH42; rc=$?
+check "an unauthorized phone is refused with what to do" '[ $rc = 1 ] && grep -q "accept the USB debugging prompt" "$T/err"'
+X=SIM_LEASE_MAX_ANDROID=1; out=$(sl acquire android 2>/dev/null)
+check "the phone doesn't count in the cap: an emulator still boots" '[ "$out" = emulator-5554 ]'; X=""
+out=$(sl acquire ios --serial $(echo $P1 | tr A-F a-f) 2>/dev/null)
+check "iOS --serial: a lowercase UDID gets the wired iPhone" '[ "$out" = $P1 ] && [ -f "$D/.physical/ios-$P1" ]'
+check "still no command sent to a phone" 'nohw'
+
+echo "== 13. physical: refused actions and IDs"
+reset; phones; transcript $ME.jsonl 0; sl acquire android --physical > /dev/null 2>&1; : > "$S/calls"
+for c in "kill $R" "pin $R" "unpin $R" "kill $P1" "pin $P1" "kill UNAUTH42" "kill R3CRA0413MX" "kill 192.168.1.20:5555"; do
+  sl $c > /dev/null 2> "$T/err"; rc=$?
+  check "$c: refused (exit 2)" '[ $rc = 2 ]'
+done
+sl pin R3CRA0413MX > /dev/null 2>&1; rc=$?; check "pin of an unplugged, unleased phone serial: refused (exit 2)" '[ $rc = 2 ]'
+sl pin Pixel_A > /dev/null 2>&1; rc=$?; check "pin of an AVD name still works" '[ $rc = 0 ] && grep -q "^Pixel_A	" "$D/.pinned"'; sl unpin Pixel_A > /dev/null
+check "pin/unpin left .pinned alone" '[ ! -s "$D/.pinned" ]'
+for a in "--serial bad;id" "--serial emulator-5554" "--serial ../x" "--serial $U1" "--physical --name Pixel_A"; do
+  p=android; [ "$a" = "--serial $U1" ] && p=ios
+  sl acquire $p $a > /dev/null 2>&1; rc=$?
+  check "acquire $p $a: refused (exit 2)" '[ $rc = 2 ]'
+done
+sl acquire ios --serial 0000 > /dev/null 2>&1; check "acquire ios --serial with a non-UDID: exit 2" '[ $? = 2 ]'
+sed -i "" "s/^since=.*/since=1/" "$D/.physical/android-$R"; ago 120 "$D/.physical/android-$R"; rm -f "$H/.claude/projects/p/$ME.jsonl"
+printf 'platform=android\nname=SM_G998B\nsession=none\nsince=1\nreleased_at=1\nhost=\n' > "$D/$R"   # a forged virtual lease on the phone
+X=SIM_LEASE_ADOPT_UNMANAGED=1 sl reap; X=SIM_LEASE_ADOPT_UNMANAGED=1 sl shutdown-idle > /dev/null 2>&1
+check "reap, shutdown-idle and adoption leave the phone alone" 'nohw && ! grep -q "emu kill" "$S/calls" && [ ! -f "$D/$R" ]'
+check "the idle session's phone lease expired (file only)" '[ ! -f "$D/.physical/android-$R" ] && grep -q "physical lease expired: android $R" "$D/sim-lease.log"'
+reset; printf '%s\n' "SAME1	device usb:1-1 model:A transport_id:1" "SAME1	device usb:1-2 model:B transport_id:2" > "$S/usb"
+check "two devices with the same serial: id-conflict" '[ "$(jf "[.[] | select(.id==\"SAME1\") | .state] | unique | join(\",\")")" = id-conflict ]'
+sl acquire android --serial SAME1 > /dev/null 2>&1; check "id-conflict can't be leased" '[ $? = 1 ] && [ ! -d "$D/.physical" ]'
+reset; printf '%s\n' "$P1	device usb:1-1 model:A transport_id:1" > "$S/usb"; printf '%s\n' "$P1	Test iPhone	physical	iOS	wired	paired	connected	booted" | iosdev
+check "an Android serial equal to an iPhone UDID: both id-conflict" '[ "$(jf "[.[] | select(.physical) | .state] | join(\",\")")" = "id-conflict,id-conflict" ]'
+reset; printf '%s\n' "$P1	Old iPhone	physical	iOS	wired	unpaired	disconnected	booted" | iosdev
+sl acquire ios --physical > /dev/null 2> "$T/err"; check "unpaired iPhone: refused, says Trust" '[ $? = 1 ] && grep -q "tap Trust" "$T/err"'
+reset; /usr/bin/jq -n --arg u $P1 '{result: {devices: [{hardwareProperties: {udid: $u, reality: "physical", platform: "iOS", marketingName: "iPhone"},
+  connectionProperties: {transportType: "wired", pairingState: "paired", tunnelState: "connected"}, deviceProperties: {name: "Old Xcode", bootState: "booted"}}]}}' > "$S/iosdev"
+check "devicectl JSON from Xcode 26 and older is read too" '[ "$(jf ".[] | select(.physical) | \"\(.id) \(.name) \(.state)\"")" = "$P1 Old Xcode available" ]'
+
+echo "== 14. physical: release, unplug, expiry, wait, timeouts, concurrency"
+reset; phones; transcript $ME.jsonl 0; transcript s2.jsonl 0; sl acquire android --physical > /dev/null 2>&1
+other s2 sl release $R > /dev/null 2>&1; rc=$?
+check "another session can't release it" '[ $rc = 1 ] && [ -f "$D/.physical/android-$R" ]'
+other s2 sl release > /dev/null 2>&1; check "nor a release of everything it holds" '[ -f "$D/.physical/android-$R" ]'
+sed -i '' "/^$R/d" "$S/usb"
+check "unplugged: listed as disconnected, still leased" '[ "$(jf ".[] | select(.id==\"$R\") | \"\(.state) \(.session) \(.available)\"")" = "disconnected $ME false" ]'
+run_to 10 acquire android --serial $R; rc=$?
+check "acquire while unplugged: fails, says the lease is kept" '[ $rc = 1 ] && grep -q "lease is kept" "$T/err" && [ -f "$D/.physical/android-$R" ]'
+phones; other s2 run_to 10 acquire android --physical; rc=$?
+check "plugged back in: another session still cannot take it" '[ $rc = 3 ]'
+out=$(sl acquire android --physical 2>/dev/null); check "plugged back in: the owner gets it again" '[ "$out" = $R ]'
+sl release $R > /dev/null; check "the owner releases it: lease removed" '[ ! -f "$D/.physical/android-$R" ]'
+sl acquire android --physical > /dev/null 2>&1; echo '{"session_id":"'$ME'"}' | sl release-session
+check "release-session releases it" '[ ! -f "$D/.physical/android-$R" ]'
+reset; phones; transcript s2.jsonl 0; other s2 sl acquire android --physical > /dev/null 2>&1
+sed -i "" "s/^since=.*/since=1/" "$D/.physical/android-$R"; ago 40 "$D/.physical/android-$R"; transcript s2.jsonl 40
+sl release $R > /dev/null 2>&1; rc=$?
+check "release ID of another session's expired lease: pruned, not an error" '[ $rc = 0 ] && [ ! -f "$D/.physical/android-$R" ]'
+transcript s2.jsonl 0; other s2 sl acquire android --physical > /dev/null 2>&1
+start=$(date +%s); run_to 15 acquire android --physical --wait 3; rc=$?; took=$(( $(date +%s) - start ))
+check "--wait 3 on a busy phone: exit 3 after about 3 s" '[ $rc = 3 ] && [ $took -ge 3 ] && [ $took -le 8 ]'
+( sleep 2; ME=s2 sl release $R > /dev/null ) & sl acquire android --physical --wait 20 > "$T/out" 2>/dev/null; rc=$?; wait
+check "--wait: gets the phone once its owner releases it" '[ $rc = 0 ] && [ "$(cat "$T/out")" = $R ] && grep -q "session=$ME" "$D/.physical/android-$R"'
+reset; phones; transcript s2.jsonl 40; other s2 sl acquire android --physical > /dev/null 2>&1; sed -i "" "s/^since=.*/since=1/" "$D/.physical/android-$R"; ago 40 "$D/.physical/android-$R"
+out=$(sl acquire android --physical 2>/dev/null); check "an idle session's lease expires: another session gets the phone" '[ "$out" = $R ] && grep -q "session=$ME" "$D/.physical/android-$R"'
+reset; phones; touch "$S/hangadb" "$S/hangdc"; X=SIM_LEASE_DISCOVERY_TIMEOUT_SEC=1
+start=$(date +%s); run_to 10 json --physical; rc=$?; took=$(( $(date +%s) - start ))
+check "a hung adb or devicectl: json still answers within the discovery timeout, without phones" '[ $rc = 0 ] && [ $took -le 5 ] && [ "$(/usr/bin/jq "[.[] | select(.physical)] | length" "$T/out")" = 0 ]'
+run_to 10 acquire android --physical; rc=$?; check "acquire --physical: no device (exit 1), not a hang" '[ $rc = 1 ]'
+rm -f "$S/hangadb" "$S/hangdc"; X=""
+reset; phones; printf '%s\n' "SECOND9	device usb:1-3 model:Pixel_8 transport_id:7" >> "$S/usb"; transcript $ME.jsonl 0
+sl acquire android --serial $R > /dev/null 2>&1; sed -i "" "s/^$R	device/$R	offline/" "$S/usb"
+sl acquire android --physical > /dev/null 2> "$T/err"; rc=$?
+check "the session's phone briefly offline: acquire fails, no second phone taken" '[ $rc = 1 ] && grep -q offline "$T/err" && [ ! -f "$D/.physical/android-SECOND9" ]'
+check "no devicectl temp file left behind" '! ls -A "$D" | grep -q "^\.devicectl"'
+reset; phones; for i in 1 2 3 4 5; do transcript c$i.jsonl 0; done
+for i in 1 2 3 4 5; do ( ME=c$i sl acquire android --physical > "$T/c$i.out" 2>/dev/null; echo $? > "$T/c$i.rc" ) & done; wait
+won=$(grep -l '^0$' "$T"/c*.rc | wc -l | tr -d ' '); busy=$(grep -l '^3$' "$T"/c*.rc | wc -l | tr -d ' ')
+check "5 sessions at once: exactly one gets the phone, 4 are told it is busy" '[ "$won" = 1 ] && [ "$busy" = 4 ] && [ "$(ls "$D/.physical" | wc -l | tr -d " ")" = 1 ]'
+w=$(basename "$(grep -l '^0$' "$T"/c*.rc)" .rc); check "the winner is the lease owner" 'grep -q "session=$w" "$D/.physical/android-$R"'
+check "after all of it, no command was ever sent to a phone" 'nohw'
 
 echo; echo "$pass passed, $fail failed"; [ "$fail" = 0 ]

@@ -116,6 +116,74 @@ struct DeviceRow: View {
     }
 }
 
+/// A phone or tablet plugged in by USB: read-only. No pin, no power, no "show" button, since
+/// sim-lease never acts on one; only who leases it, its state, and a link to that session.
+struct PhysicalDeviceRow: View {
+    @EnvironmentObject var store: Store
+    let device: Device
+
+    var body: some View {
+        let session = store.session(for: device)
+        HStack(spacing: 6) {
+            Image(systemName: device.isIOS ? "iphone.gen3" : "smartphone")
+                .font(.system(size: 18))
+                .foregroundStyle(device.live ? Color.blue : .secondary)
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "cable.connector").font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.secondary).offset(x: 6, y: 2)
+                }
+                .frame(width: 30, height: 40)
+                .accessibilityLabel(L("Physical device, connected by USB", "Appareil physique, branché en USB"))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name.isEmpty ? device.id : device.name).font(.system(size: 13, weight: .medium))
+                status(session).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .hoverTarget(enabled: session != nil,
+                         help: session.map { L("Open session “\($0.title)”", "Ouvrir la session « \($0.title) »") } ?? "") {
+                if let s = session { store.open(s) }
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.vertical, 3).padding(.horizontal, 8)
+        .help(L("Physical device: SimBar never shuts it down nor pins it. A session leases it only when asked to (sim-lease acquire --physical or --serial).",
+                "Appareil physique : SimBar ne l'éteint ni ne l'épingle jamais. Une session ne le réserve que si on le lui demande (sim-lease acquire --physical ou --serial)."))
+        .contextMenu {
+            Button(L("Copy identifier", "Copier l'identifiant")) {
+                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(device.id, forType: .string)
+            }
+        }
+    }
+
+    @ViewBuilder func status(_ s: AppSession?) -> some View {
+        let state = stateText
+        if device.live {
+            let mins = max(0, (Int(Date().timeIntervalSince1970) - device.lastActive) / 60)
+            Text(s?.title ?? "Session \(device.session.prefix(8))").foregroundColor(.blue)
+                + Text(state.map { " · \($0)" } ?? (L(" · leased · USB", " · réservé · USB") + (mins > 1 ? L(" · active \(mins) min ago", " · actif il y a \(mins) min") : "")))
+        } else {
+            Text(state ?? L("Free · USB · leased only on request", "Libre · USB · réservé seulement sur demande"))
+        }
+    }
+
+    /// What keeps it from being leased; nil when it is available.
+    var stateText: String? {
+        switch device.state ?? "available" {
+        case "available": return nil
+        case "unauthorized": return L("USB debugging not allowed: accept the prompt on the phone", "Débogage USB non autorisé : accepter l'invite sur le téléphone")
+        case "offline": return L("Offline", "Hors ligne")
+        case "no-permissions": return L("No USB permission", "Pas de permission USB")
+        case "unpaired": return L("Not trusted: unlock it and tap Trust", "Non approuvé : le déverrouiller et toucher « Se fier »")
+        case "developer-mode-off": return L("Developer Mode is off", "Mode développeur désactivé")
+        case "not-booted": return L("Not started", "Pas démarré")
+        case "id-conflict": return L("Same identifier as another device: not leased", "Même identifiant qu'un autre appareil : non réservé")
+        case "disconnected": return L("Unplugged · lease kept until the session goes idle", "Débranché · réservation gardée jusqu'à l'inactivité de la session")
+        default: return L("Unavailable", "Indisponible")
+        }
+    }
+}
+
 /// A clickable part of a row that highlights on its own when hovered. A real button, so
 /// VoiceOver and keyboard navigation can trigger it too.
 struct HoverTarget: ViewModifier {
@@ -186,17 +254,24 @@ struct Panel: View {
             }
             .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
 
-            if store.devices.isEmpty {
+            let virtual = store.virtualDevices, physical = store.devices.filter(\.isPhysical)
+            if virtual.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "checkmark.circle").font(.system(size: 24)).foregroundStyle(.green)
                     Text(L("No simulator running", "Aucun simulateur démarré")).foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity).padding(.vertical, 24)
+                .frame(maxWidth: .infinity).padding(.vertical, physical.isEmpty ? 24 : 12)
             } else {
-                section("iOS", store.devices.filter(\.isIOS))
-                section("Android", store.devices.filter { !$0.isIOS })
-                actionBar.padding(10)
+                section("iOS", virtual.filter(\.isIOS))
+                section("Android", virtual.filter { !$0.isIOS })
             }
+            if !physical.isEmpty {
+                Text(L("Physical devices (USB) · \(physical.count)", "Appareils physiques (USB) · \(physical.count)"))
+                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).padding(.top, 6)
+                ForEach(physical, id: \.rowKey) { PhysicalDeviceRow(device: $0) }
+            }
+            if !virtual.isEmpty { actionBar.padding(10) } else if !physical.isEmpty { Spacer().frame(height: 8) }
         }
         .frame(width: 460)
         .background {
@@ -272,9 +347,11 @@ struct Panel: View {
 
     /// Summary of what is idle, with the bulk shutdown actions.
     var actionBar: some View {
-        let idleDevices = store.devices.filter { !$0.live && !store.isPinned($0) }
+        // simulators and emulators only: phones are never shut down
+        let virtual = store.virtualDevices
+        let idleDevices = virtual.filter { !$0.live && !store.isPinned($0) }
         let idle = idleDevices.count
-        let used = store.devices.filter(\.live).count
+        let used = virtual.filter(\.live).count
         let idleMemory = idleDevices.reduce(UInt64(0)) { $0 + (store.usage[$1.usageKey]?.memory ?? 0) }
         return HStack(spacing: 10) {
             Image(systemName: idle > 0 ? "moon.zzz.fill" : "checkmark.circle.fill")
@@ -297,7 +374,7 @@ struct Panel: View {
             }
             Menu {
                 Button(role: .destructive) { store.killAll() } label: {
-                    Label(L("Shut down all, even in use (\(store.devices.count))", "Tout éteindre, même ceux utilisés (\(store.devices.count))"), systemImage: "power")
+                    Label(L("Shut down all simulators, even in use (\(virtual.count))", "Éteindre tous les simulateurs, même ceux utilisés (\(virtual.count))"), systemImage: "power")
                 }
             } label: {
                 Image(systemName: "ellipsis").frame(width: 20, height: 20)

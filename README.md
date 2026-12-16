@@ -63,7 +63,21 @@ You can reopen it at any time from the gear menu in SimBar. From then on, new Cl
 | A device is pinned (`sim-lease pin ID`, or the pin in SimBar) | It is not shut down automatically for `SIM_LEASE_PIN_HOURS` (12 h by default), then the pin lapses. Sessions can still lease it |
 | The cap is reached and no device can be freed | `acquire` exits with code 3; retry with `--wait 300` |
 
-Physical devices are never touched: only simulators and emulators (`emulator-*` serials) are listed or shut down.
+### Physical devices
+
+A phone or tablet plugged into the Mac by USB can be leased too, but only when a session asks for one: `sim-lease acquire android --physical` (or `ios`) gives a free one, and `--serial ID` a given one. A plain `acquire` never hands out a phone, and phones don't count in the caps.
+
+| What | Behavior |
+|---|---|
+| Discovery | Read-only, on the Mac: `adb devices -l` (devices with a `usb:` field only) and `xcrun devicectl list devices` (wired iPhones and iPads only). Network, wireless (`ip:port`, mDNS) and simulator entries are left out. Each listing is stopped after `SIM_LEASE_DISCOVERY_TIMEOUT_SEC` (10 s) |
+| Lease | One session at a time, owned by its Claude Code session. `acquire` again returns the same phone; another session gets exit code 3 (retry with `--wait`) |
+| Not ready | An unauthorized, offline, untrusted (unpaired), Developer-Mode-off or unavailable device is listed with its state and never leased; `acquire` says what to do on the phone (exit 1). Two devices with the same identifier are both marked `id-conflict` and never leased |
+| Expiry | Like a simulator's lease: it lapses once its session is idle `SIM_LEASE_STALE_MIN` (20 min, counted from the transcript and the last `acquire`), with no extra grace period, since nothing is shut down. Re-run `acquire` before a long test run |
+| Unplugged | The lease stays with its session (shown as `disconnected`) until that session goes idle `SIM_LEASE_STALE_MIN`; plugged back in, it is still that session's |
+| Release | `sim-lease release` by its owner, the SessionEnd hook, or expiry once the session is idle. Another session can't release it |
+| Never | sim-lease sends nothing to a phone: no `adb -s`, no devicectl action. `kill`, `pin`, `unpin`, `reap`, `shutdown-idle` and adoption refuse or skip physical devices (exit 2 for an explicit ID) |
+
+Physical leases are files in `~/.claude/sim-leases/.physical/`, which versions before physical devices ignore.
 
 Leases are plain files in `~/.claude/sim-leases/`, along with a log (`sim-lease.log`).
 
@@ -103,12 +117,13 @@ sim-lease config reset                    # every key back to its default
 
 ```
 sim-lease acquire ios|android [--name NAME] [--wait SECS]   print the UDID / adb serial of a leased device
+sim-lease acquire ios|android --physical|--serial ID [--wait SECS]   lease a phone plugged in by USB
 sim-lease release [ID]               release this session's lease(s); the device stays warm for reuse
 sim-lease release-session [SID]      release every lease of a session (used by the SessionEnd hook)
-sim-lease status                     booted devices and who holds them
-sim-lease json                       the same, as JSON (used by SimBar)
+sim-lease status                     booted devices, phones plugged in by USB, and who holds them
+sim-lease json [--physical]          the same, as JSON (used by SimBar); --physical adds the phones
 sim-lease pin|unpin ID               keep a device alive for SIM_LEASE_PIN_HOURS / let it be shut down again
-sim-lease kill ID                    shut a device down now, whoever holds it
+sim-lease kill ID                    shut a simulator or emulator down now, whoever holds it
 sim-lease shutdown-idle              shut down every booted device without an active lease, now
 sim-lease reap                       run the cleanup once (SimBar does this every 5 min)
 sim-lease config [json]              show the configuration
@@ -163,7 +178,7 @@ By hand, remove:
   - for T3 Code, the `T3CODE_THREAD_ID` environment variable, T3's database (`~/.t3/userdata/statev2.sqlite`, read-only) and its `t3code://threads/…` deep link. An update of T3 Code can break session names and links there too.
 - It only works if sessions follow the rule. A session that boots a device itself bypasses the cap; with `SIM_LEASE_ADOPT_UNMANAGED=0` such a device is left alone until a session leases it.
 - A simulator created because all those with the requested name were taken starts empty: apps and data aren't copied, and `acquire` says so. It is kept for later sessions and never deleted automatically; delete it with `xcrun simctl delete UDID` if you don't need it.
-- Physical devices are never touched.
+- Physical devices are only listed and leased: sim-lease can't install, run or reset anything on them, and a lease only works if every session gets phones through `acquire --physical`/`--serial`.
 - macOS only.
 
 ## Development

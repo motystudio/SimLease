@@ -9,6 +9,6 @@ Several Claude sessions run in parallel on this Mac, so get every device from `~
 - Call `acquire` again later in the session: it returns the same device you already hold (it is idempotent) and refreshes your lease, so also re-run it before a long build or test run. Don't switch to another booted device that isn't yours: another session may be using it.
 - Exit code 3 = no device is free. Retry with `--wait 300` and a long tool timeout. If that fails too, or `acquire` fails for another reason, tell the user the test is blocked and why (they can raise the cap or shut a device down): don't drop the test silently, and don't bypass the cap.
 - When you are done with the device, run `~/.claude/bin/sim-lease release`, unless the user may want to look at the app or ask for a follow-up: then keep it, the lease expires on its own once the session goes idle. A released device stays warm for a while (`SIM_LEASE_GRACE_MIN`, 10 min by default) for another session, then is shut down.
-- Never shut down a device you didn't lease, and never touch physical devices.
+- Never shut down a device you didn't lease. Use a phone or tablet plugged in by USB only when the user or the project asks for one: lease it with `acquire ios|android --physical` (or `--serial ID`) first, use only that ID, and `release` it when done. A plain `acquire` never gives a phone. Never shut down, reset or change the settings of a physical device.
 - `~/.claude/bin/sim-lease status` shows who holds what.
 </simulators>

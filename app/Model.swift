@@ -42,7 +42,19 @@ struct Device: Identifiable, Decodable, Equatable {
     let pinned: Bool
     /// Minutes before the pin lapses, -1 without one or when pins never lapse (older scripts: absent).
     let pinLeftMin: Int?
+    /// A phone or tablet plugged in by USB (scripts with physical devices). SimBar only lists it:
+    /// it never pins, shuts down or shows one.
+    let physical: Bool?
+    /// Physical devices: "usb".
+    let connection: String?
+    /// Physical devices: available, unauthorized, offline, no-permissions, unpaired,
+    /// developer-mode-off, unavailable, not-booted, id-conflict, disconnected.
+    let state: String?
+    let available: Bool?
 
+    var isPhysical: Bool { physical == true }
+    /// Unique even when an Android serial equals an iPhone's UDID (both listed as id-conflict).
+    var rowKey: String { "\(platform)-\(id)" }
     var isIOS: Bool { platform == "ios" }
     var isUnmanaged: Bool { session == "unmanaged" || session.isEmpty }
     /// Key used by Sampler: iOS UDID, or AVD name for an emulator.
@@ -324,7 +336,13 @@ final class Store: ObservableObject {
         }
     }
 
-    func refresh() { perform([]) }
+    /// A plain reload is skipped while another one is queued: listing the phones can take up to
+    /// twice SIM_LEASE_DISCOVERY_TIMEOUT_SEC, longer than the timer's 15 s. `force`: after an
+    /// install, whose result a reload queued earlier wouldn't show.
+    func refresh(force: Bool = false) {
+        guard force || pending == 0 else { return }
+        perform([])
+    }
 
     /// Runs sim-lease commands on the serial queue, reloads the list, and only then clears
     /// `done` from busy / pin overrides, so the row never flickers back to its old state.
@@ -335,7 +353,8 @@ final class Store: ObservableObject {
         let sampler = self.sampler
         queue.async {
             for c in commands { run(c) }
-            let data = run(["json"])
+            // --physical: the phones plugged in by USB too (a script without them ignores the flag)
+            let data = run(["json", "--physical"])
             let list = (try? JSONDecoder().decode([Device].self, from: data)) ?? []
             let usage = sampler.sample()
             let setup = Dictionary(uniqueKeysWithValues: SetupItem.allCases.map { ($0, self.setup.state($0)) })
@@ -361,13 +380,17 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Simulators and emulators: the devices SimBar can act on.
+    var virtualDevices: [Device] { devices.filter { !$0.isPhysical } }
+
     func kill(_ d: Device) {
+        guard !d.isPhysical else { return }   // never a phone
         busy.insert(d.id)
         perform([["kill", d.id]], done: [d.id])
     }
 
     func killIdle() {
-        let ids = Set(devices.filter { !$0.live && !isPinned($0) }.map(\.id))
+        let ids = Set(virtualDevices.filter { !$0.live && !isPinned($0) }.map(\.id))
         busy.formUnion(ids)
         perform([["shutdown-idle"]], done: ids)
     }
@@ -376,13 +399,14 @@ final class Store: ObservableObject {
     func isPinned(_ d: Device) -> Bool { pinOverride[d.id] ?? d.pinned }
 
     func togglePin(_ d: Device) {
+        guard !d.isPhysical else { return }
         let on = !isPinned(d)
         pinOverride[d.id] = on
         perform([[on ? "pin" : "unpin", d.id]], done: [d.id])
     }
 
     func killAll() {
-        let ids = Set(devices.map(\.id))
+        let ids = Set(virtualDevices.map(\.id))   // phones are never shut down
         busy.formUnion(ids)
         perform(ids.map { ["kill", $0] }, done: ids)
     }
@@ -416,6 +440,7 @@ final class Store: ObservableObject {
     /// Brings the device's window forward. Android: the emulator's own window.
     /// iOS: Simulator.app on that device; Xcode 27+ has DeviceHub instead, which can't be told which device to show.
     func show(_ d: Device) {
+        guard !d.isPhysical else { return }
         if !d.isIOS {
             if let pid = usage[d.usageKey]?.rootPid, pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
                 app.activate()
@@ -454,7 +479,7 @@ final class Store: ObservableObject {
                         NSApp.activate()
                         alert.runModal()
                     }
-                    self.refresh()
+                    self.refresh(force: true)
                     // a newer script may know `config`
                     if items.contains(.script) { SimLeaseConfig.shared.load() }
                 }
@@ -494,7 +519,7 @@ final class Store: ObservableObject {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     run.finished = true
-                    self.refresh()
+                    self.refresh(force: true)
                     if items.contains(.script) { SimLeaseConfig.shared.load() }   // a newer script may know `config`
                 }
             }

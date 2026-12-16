@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Physical devices plugged in by USB: `sim-lease status` and `json --physical` list Android phones (`adb devices -l`) and wired iPhones and iPads (`xcrun devicectl list devices`) with their state, read-only. Network and wireless devices are left out. A plain `json` leaves them out, so SimBar 1.2.0 and older never offer to shut one down.
+- `sim-lease acquire ios|android --physical` leases a free one, `--serial ID` a given one, with `--wait`. One session at a time; `acquire` is idempotent, `release` is owner-only, and a lease expires once its session is idle. A phone is never handed out by a plain `acquire` and never counts in the caps.
+- SimBar lists physical devices in their own section, read-only: who leases them, or what keeps them from being leased (unauthorized, untrusted, Developer Mode off, unplugged…). They have no pin or power button and aren't counted in the menu bar.
+
+### Changed
+
+- `kill`, `pin` and `unpin` refuse a physical device (exit 2), and `kill` accepts only a simulator UDID or an `emulator-*` serial. Shutting down checks the ID's shape too, whatever a lease file says.
+- The `<simulators>` rule allows a phone when the user or project asks for one, leased with `--physical` or `--serial`.
+
 ## [1.2.0] - 2026-12-06
 
 ### Added
