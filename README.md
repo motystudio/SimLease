@@ -73,7 +73,7 @@ A phone or tablet plugged into the Mac by USB can be leased too, but only when a
 | Lease | One session at a time, owned by its Claude Code session. `acquire` again returns the same phone; another session gets exit code 3 (retry with `--wait`) |
 | Not ready | An unauthorized, offline, untrusted (unpaired), Developer-Mode-off or unavailable device is listed with its state and never leased; `acquire` says what to do on the phone (exit 1). Two devices with the same identifier are both marked `id-conflict` and never leased |
 | Expiry | Like a simulator's lease: it lapses once its session is idle `SIM_LEASE_STALE_MIN` (20 min, counted from the transcript and the last `acquire`), with no extra grace period, since nothing is shut down. Re-run `acquire` before a long test run |
-| Unplugged | The lease stays with its session (shown as `disconnected`) until that session goes idle `SIM_LEASE_STALE_MIN`; plugged back in, it is still that session's |
+| Unplugged | The lease stays with its session (shown as `disconnected`) until that session goes idle `SIM_LEASE_STALE_MIN`; plugged back in, it is still that session's. Meanwhile `--physical` doesn't give that session another phone (`--serial ID` does) |
 | Release | `sim-lease release` by its owner, the SessionEnd hook, or expiry once the session is idle. Another session can't release it |
 | Never | sim-lease sends nothing to a phone: no `adb -s`, no devicectl action. `kill`, `pin`, `unpin`, `reap`, `shutdown-idle` and adoption refuse or skip physical devices (exit 2 for an explicit ID) |
 

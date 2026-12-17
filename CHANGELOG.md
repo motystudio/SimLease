@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-17
+
 ### Added
 
 - Physical devices plugged in by USB: `sim-lease status` and `json --physical` list Android phones (`adb devices -l`) and wired iPhones and iPads (`xcrun devicectl list devices`) with their state, read-only. Network and wireless devices are left out. A plain `json` leaves them out, so SimBar 1.2.0 and older never offer to shut one down.
@@ -78,7 +80,8 @@ Initial public release.
 - Automatic updates with Sparkle.
 - Homebrew cask (`brew install --cask motystudio/tap/simlease`), signed and notarized universal build (Apple silicon and Intel).
 
-[Unreleased]: https://github.com/motystudio/SimLease/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/motystudio/SimLease/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/motystudio/SimLease/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/motystudio/SimLease/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/motystudio/SimLease/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/motystudio/SimLease/compare/v1.0.0...v1.1.0

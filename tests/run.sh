@@ -408,6 +408,9 @@ reset; phones; printf '%s\n' "SECOND9	device usb:1-3 model:Pixel_8 transport_id:
 sl acquire android --serial $R > /dev/null 2>&1; sed -i "" "s/^$R	device/$R	offline/" "$S/usb"
 sl acquire android --physical > /dev/null 2> "$T/err"; rc=$?
 check "the session's phone briefly offline: acquire fails, no second phone taken" '[ $rc = 1 ] && grep -q offline "$T/err" && [ ! -f "$D/.physical/android-SECOND9" ]'
+sed -i '' "/^$R/d" "$S/usb"; sl acquire android --physical > /dev/null 2> "$T/err"; rc=$?
+check "the session's phone unplugged: acquire fails, no second phone taken" '[ $rc = 1 ] && grep -q "not plugged in" "$T/err" && [ ! -f "$D/.physical/android-SECOND9" ]'
+out=$(sl acquire android --serial SECOND9 2>/dev/null); check "...but --serial still leases the one asked for" '[ "$out" = SECOND9 ] && [ -f "$D/.physical/android-$R" ]'
 check "no devicectl temp file left behind" '! ls -A "$D" | grep -q "^\.devicectl"'
 reset; phones; for i in 1 2 3 4 5; do transcript c$i.jsonl 0; done
 for i in 1 2 3 4 5; do ( ME=c$i sl acquire android --physical > "$T/c$i.out" 2>/dev/null; echo $? > "$T/c$i.rc" ) & done; wait
